@@ -486,10 +486,10 @@ ScopedAStatus KeyMintDevice::generateKey(const std::vector<KeyParameter>& inKeyP
     KMV1::ErrorCode errorCode;
 
     for (const auto& keyParam : inKeyParams) {
-        if ((int32_t)keyParam.tag == (int32_t)KM_TAG_FBE_ICE) {
+        if((int32_t)keyParam.tag==(int32_t)KM_TAG_FBE_ICE) {
             android::hardware::keymaster::V4_0::KeyParameter param1;
-            param1.tag = static_cast<::android::hardware::keymaster::V4_0::Tag>(
-                android::hardware::keymaster::V4_0::KM_TAG_FBE_ICE);
+            param1.tag = static_cast<::android::hardware::keymaster::V4_0::Tag>
+			(android::hardware::keymaster::V4_0::KM_TAG_FBE_ICE);
             param1.f.boolValue = true;
             legacyKeyGenParams.push_back(param1);
             break;
