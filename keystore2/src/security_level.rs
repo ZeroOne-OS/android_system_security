@@ -943,12 +943,10 @@ impl KeystoreSecurityLevel {
             Some(AttestationKeyInfo::RkpdProvisioned { attestation_key, attestation_certs })
                 if should_use_keybox =>
             {
+                let request =
+                    KeyGenerationRequest { caller_uid, key: &key, params: &params, flags, entropy };
                 return self.generate_key_with_rkpd_keybox_fallback(
-                    caller_uid,
-                    &key,
-                    &params,
-                    flags,
-                    entropy,
+                    request,
                     attestation_key,
                     attestation_certs,
                 );
@@ -1071,14 +1069,11 @@ impl KeystoreSecurityLevel {
 
     fn generate_key_with_rkpd_keybox_fallback(
         &self,
-        caller_uid: AppUid,
-        key: &KeyDescriptor,
-        params: &[KeyParameter],
-        flags: i32,
-        entropy: &[u8],
+        request: KeyGenerationRequest<'_>,
         attestation_key: AttestationKey,
         attestation_certs: Vec<u8>,
     ) -> Result<KeyMetadata> {
+        let KeyGenerationRequest { caller_uid, key, params, flags, entropy } = request;
         let Some(service) = self.connect_keybox_service() else {
             let creation_result = self.generate_key_with_rkpd_attest_key(
                 key,
