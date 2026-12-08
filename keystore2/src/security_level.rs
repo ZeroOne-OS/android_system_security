@@ -940,51 +940,26 @@ impl KeystoreSecurityLevel {
                 &issuer_subject,
                 &params,
             ),
+            Some(AttestationKeyInfo::RkpdProvisioned { attestation_key, attestation_certs })
+                if should_use_keybox =>
+            {
+                return self.generate_key_with_rkpd_keybox_fallback(
+                    caller_uid,
+                    &key,
+                    &params,
+                    flags,
+                    entropy,
+                    attestation_key,
+                    attestation_certs,
+                );
+            }
             Some(AttestationKeyInfo::RkpdProvisioned { attestation_key, attestation_certs }) => {
-                self.upgrade_rkpd_keyblob_if_required_with(&attestation_key.keyBlob, &[], |blob| {
-                    let dynamic_attest_key = Some(AttestationKey {
-                        keyBlob: blob.to_vec(),
-                        attestKeyParams: vec![],
-                        issuerSubjectName: attestation_key.issuerSubjectName.clone(),
-                    });
-                    self.generate_key_and_retry_on_att_id_mismatch(
-                        &params,
-                        dynamic_attest_key.as_ref(),
-                    )
-                })
-                .context(ks_err!(
-                    "While generating Key {:?} with remote \
-                    provisioned attestation key and params: {:?}.",
-                    key.alias,
-                    log_security_safe_params(&params)
-                ))
-                .map(|(mut result, _)| {
-                    if read_bool("remote_provisioning.use_cert_processor", false).unwrap_or(false) {
-                        let _wp = self.watch_millis(
-                            concat!(
-                                "KeystoreSecurityLevel::generate_key (RkpdProvisioned): ",
-                                "calling KeystorePostProcessor::process_certificate_chain",
-                            ),
-                            1000, // Post processing may take a little while due to network call.
-                        );
-                        // process_certificate_chain would either replace the certificate chain if
-                        // post-processing is successful or it would fallback to the original chain
-                        // on failure. In either case, we should get back the certificate chain
-                        // that is fit for storing with the newly generated key.
-                        result.certificateChain =
-                            process_certificate_chain(result.certificateChain, attestation_certs);
-                    } else {
-                        // The `certificateChain` in a `KeyCreationResult` should normally have one
-                        // `Certificate` for each certificate in the chain. To avoid having to
-                        // unnecessarily parse the RKP chain (which is concatenated DER-encoded
-                        // certs), stuff the whole concatenated chain into a single `Certificate`.
-                        // This is untangled by `store_new_key()`.
-                        result
-                            .certificateChain
-                            .push(Certificate { encodedCertificate: attestation_certs });
-                    }
-                    result
-                })
+                self.generate_key_with_rkpd_attest_key(
+                    &key,
+                    &params,
+                    attestation_key,
+                    attestation_certs,
+                )
             }
             None => self.generate_key_and_retry_on_att_id_mismatch(&params, None).context(ks_err!(
                 "While generating without a provided \
@@ -1051,6 +1026,111 @@ impl KeystoreSecurityLevel {
             log_security_safe_params(params)
         ))
         .map(|(result, _)| result)
+    }
+
+    fn generate_key_with_rkpd_attest_key(
+        &self,
+        key: &KeyDescriptor,
+        params: &[KeyParameter],
+        attestation_key: AttestationKey,
+        attestation_certs: Vec<u8>,
+    ) -> Result<KeyCreationResult> {
+        self.upgrade_rkpd_keyblob_if_required_with(&attestation_key.keyBlob, &[], |blob| {
+            let dynamic_attest_key = Some(AttestationKey {
+                keyBlob: blob.to_vec(),
+                attestKeyParams: vec![],
+                issuerSubjectName: attestation_key.issuerSubjectName.clone(),
+            });
+            self.generate_key_and_retry_on_att_id_mismatch(params, dynamic_attest_key.as_ref())
+        })
+        .context(ks_err!(
+            "While generating Key {:?} with remote \
+            provisioned attestation key and params: {:?}.",
+            key.alias,
+            log_security_safe_params(params)
+        ))
+        .map(|(mut result, _)| {
+            if read_bool("remote_provisioning.use_cert_processor", false).unwrap_or(false) {
+                let _wp = self.watch_millis(
+                    concat!(
+                        "KeystoreSecurityLevel::generate_key (RkpdProvisioned): ",
+                        "calling KeystorePostProcessor::process_certificate_chain",
+                    ),
+                    1000, // Post processing may take a little while due to network call.
+                );
+                result.certificateChain =
+                    process_certificate_chain(result.certificateChain, attestation_certs);
+            } else {
+                result
+                    .certificateChain
+                    .push(Certificate { encodedCertificate: attestation_certs });
+            }
+            result
+        })
+    }
+
+    fn generate_key_with_rkpd_keybox_fallback(
+        &self,
+        caller_uid: AppUid,
+        key: &KeyDescriptor,
+        params: &[KeyParameter],
+        flags: i32,
+        entropy: &[u8],
+        attestation_key: AttestationKey,
+        attestation_certs: Vec<u8>,
+    ) -> Result<KeyMetadata> {
+        let Some(service) = self.connect_keybox_service() else {
+            let creation_result = self.generate_key_with_rkpd_attest_key(
+                key,
+                params,
+                attestation_key,
+                attestation_certs,
+            )?;
+            return self
+                .store_new_key(key.clone(), creation_result, caller_uid.owning_user(), Some(flags))
+                .context(ks_err!());
+        };
+
+        let keybox_params = build_keybox_key_parameters(params);
+        match self.generate_key_with_rkpd_attest_key(
+            key,
+            params,
+            attestation_key,
+            attestation_certs,
+        ) {
+            Ok(mut creation_result) => {
+                if !self.try_replace_chain_via_keybox_service(
+                    &service,
+                    caller_uid,
+                    key,
+                    &keybox_params,
+                    &mut creation_result,
+                ) {
+                    if let Some(sw_result) = self.try_create_software_fallback_result(
+                        &service,
+                        caller_uid,
+                        key,
+                        params,
+                        entropy,
+                        &keybox_params,
+                    ) {
+                        creation_result = sw_result;
+                    }
+                }
+                self.store_new_key(
+                    key.clone(),
+                    creation_result,
+                    caller_uid.owning_user(),
+                    Some(flags),
+                )
+                .context(ks_err!())
+            }
+            Err(_) => {
+                // Hardware RKP generation failed (e.g. CANNOT_ATTEST_IDS); fall back to the
+                // stripped hardware + keybox chain / software import path.
+                self.generate_key_with_keybox_fallback(caller_uid, key, params, flags, entropy)
+            }
+        }
     }
 
     fn generate_key_without_provided_attest_key(
